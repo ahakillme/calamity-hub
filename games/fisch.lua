@@ -101,8 +101,17 @@ local function readf(a)
     if ok and type(v) == "number" and v == v and v > -1e6 and v < 1e6 then return v end
     return nil
 end
+-- The VM's Instances are userdata (as in Roblox), so arithmetic on one is an error: the address
+-- comes from _unc3_addr. A plain number (an address read from memory) is used as it is.
+local function addr_of(inst)
+    if type(inst) == "number" then return inst end
+    local a = inst and _unc3_addr and _unc3_addr(inst) or 0
+    return a ~= 0 and a or nil
+end
 local function quad(inst, off)
-    return readf(inst + off), readf(inst + off + 4), readf(inst + off + 8), readf(inst + off + 12)
+    local a = addr_of(inst)
+    if not a then return nil, nil, nil, nil end
+    return readf(a + off), readf(a + off + 4), readf(a + off + 8), readf(a + off + 12)
 end
 local function on_screen(x, y, w, h)
     if not (x and y and w and h) then return false end
@@ -893,6 +902,12 @@ table.insert(LOCATIONS, { name = "Hub: Rods", list = {
 local UI_URL = "https://raw.githubusercontent.com/ars240/256-UI/refs/heads/main/src.lua"
 local Lib = loadstring(game:HttpGet(UI_URL))() or UI256
 
+-- a row marked like this is left out of the saved settings (see the auto save at the end of build_panel)
+local function nosave(row)
+    if row then row.NoSave = true end
+    return row
+end
+
 local TP = { cat = 1, loc = 1, busy = false, msg = "" }
 local loc_dd                       -- the place dropdown
 local PLACES = {}                  -- dropdown label -> { category, place }
@@ -1337,9 +1352,14 @@ end
 local IR_CLASS_KEYS = { { "OnReelCreated" }, { "ActiveReel" }, { "ActiveReel", "OnReelCreated" }, { "Aborted" } }
 function EX.ir_find_class()
     if IR.class then return IR.class end
+    -- a heap search takes 10-16 s the first time (it walks the game's whole Lua heap): never run two at
+    -- once - the background search and the reel's own loop used to, which doubled the wait for the first reel
+    if IR.searching then return nil end
+    IR.searching = true
     IR.ccombo = (IR.ccombo or 0) % #IR_CLASS_KEYS + 1
     local keys = IR_CLASS_KEYS[IR.ccombo]
     local ok, addrs = pcall(gc.find, table.unpack(keys))
+    IR.searching = false
     if not ok or type(addrs) ~= "table" then return nil end
     for _, a in ipairs(addrs) do
         local okr, _, ty = pcall(gc.read, a)
@@ -1389,7 +1409,7 @@ function EX.ir_session()
                 EX.ir_find_class()                       -- one heap search for the class table
                 reel, mods = ir_class_reel()
             end
-            if not reel and not IR.class then            -- still no class table: search for the reel itself
+            if not reel and not IR.class and not IR.searching and not IR.finding then   -- no class search left: search for the reel itself
                 via = "key search"
                 IR.combo = IR.combo % #IR_CANDS + 1
                 reel, mods = ir_find_reel(IR_CANDS[IR.combo])
@@ -1425,22 +1445,28 @@ function EX.ir_session()
     end)
 end
 
+-- Looks for the reel class table in the background. Started when the script loads (not only when instant reel is
+-- switched on): the first heap search takes 10-16 s, and starting it at the switch is what made the first reel
+-- of a session go unpatched - the class table turned up after that reel was nearly over.
+function EX.ir_find_class_bg()
+    if IR.class or IR.finding then return end
+    IR.finding = true
+    spawn(function()
+        local tries = 0
+        while S.running and not IR.class and tries < #IR_CLASS_KEYS * 2 do
+            tries = tries + 1
+            EX.ir_find_class()
+            task.wait(0.2)
+        end
+        if not IR.class and IR.on then say("ir_class", "instant reel: the reel class table was not found - searching per reel instead") end
+        IR.finding = false
+    end)
+end
+
 function EX.ir_start()
     IR.on = true
     if IR.reel then EX.ir_session() end
-    if not IR.class and not IR.finding then
-        IR.finding = true
-        spawn(function()
-            local tries = 0
-            while IR.on and S.running and not IR.class and tries < #IR_CLASS_KEYS * 2 do
-                tries = tries + 1
-                EX.ir_find_class()
-                task.wait(0.2)
-            end
-            if not IR.class then say("ir_class", "instant reel: the reel class table was not found - searching per reel instead") end
-            IR.finding = false
-        end)
-    end
+    EX.ir_find_class_bg()
 end
 
 local ir_prev, ir_t = false, 0
@@ -1566,11 +1592,11 @@ local function build_extras(win, fish, travel)
 
     -- the instant reel
     local ir = tune:Section("Instant reel", "Right")
-    ir:Toggle("Enable instant reel", false, function(on)
+    nosave(ir:Toggle("Enable instant reel", false, function(on)
         EX.ir_on = on
         if on then EX.ir_start() else EX.ir_stop() end
         log("instant reel " .. (on and "on" or "off"))
-    end, "Changes the game's reel numbers through gc.set. Off by default."):AddKeybind(nil, "Toggle")
+    end, "Changes the game's reel numbers through gc.set. Off by default."):AddKeybind(nil, "Toggle"))
     ir:Slider("Reel speed", EX.ir_speed, 1, 1, 500, "", function(v) EX.ir_speed = v end)
 
     -- ESP
@@ -1594,9 +1620,9 @@ local function build_extras(win, fish, travel)
     ch:Button("Teleport to next chest", chest_tp_next)
     ch:Button("Collect all chests", chest_run_start)
     ch:Button("Stop chest run", chest_run_stop)
-    ch:Toggle("Chest run", false, function(on)
+    nosave(ch:Toggle("Chest run", false, function(on)
         if on then chest_run_start() else chest_run_stop() end
-    end, "Starts and stops the collect all chests run, so one key does both"):AddKeybind(nil, "Toggle")
+    end, "Starts and stops the collect all chests run, so one key does both"):AddKeybind(nil, "Toggle"))
     local perf = esp:Section("Performance", "Left")
     perf:Slider("ESP update rate (Hz)", EX.esp_hz, 5, 10, 120, "Hz", function(v) EX.esp_hz = v end)
     perf:Toggle("Text outline (slower)", EX.esp_outline, function(on)
@@ -1660,15 +1686,15 @@ local function build_panel()
 
     local fish = win:Tab("Fishing", "crosshair")
     local auto = fish:Section("Automation", "Left")
-    auto:Toggle("Auto Fish", false, function(on)
+    nosave(auto:Toggle("Auto Fish", false, function(on)
         S.paused = not on; hold(false); log(S.paused and "paused" or "resumed")
-    end):AddKeybind(nil, "Toggle")
-    auto:Toggle("Auto Shake", false, function(on)
+    end):AddKeybind(nil, "Toggle"))
+    nosave(auto:Toggle("Auto Shake", false, function(on)
         S.shake_on = on; log("auto shake " .. (on and "on" or "off"))
-    end):AddKeybind(nil, "Toggle")
-    auto:Toggle("Auto Reel", false, function(on)
+    end):AddKeybind(nil, "Toggle"))
+    nosave(auto:Toggle("Auto Reel", false, function(on)
         S.reel_on = on; hold(false); log("auto reel " .. (on and "on" or "off"))
-    end):AddKeybind(nil, "Toggle")
+    end):AddKeybind(nil, "Toggle"))
 
     local stats = fish:Section("Status", "Right")
     stats:Label(function()
@@ -1692,6 +1718,27 @@ local function build_panel()
 
     build_extras(win, fish, travel)
     win:AddSettingsTab("cog")
+
+    -- Auto save and load of every setting in the window (toggles, sliders, dropdowns, text boxes such as the webhook URL, the
+    -- keybinds, the theme): the settings are loaded once now and written again whenever one changes (checked every 2 s). The file
+    -- is the library's own config "autosave" (folder "256UI_Fisch" in the workspace, JSON), written by the library. The rows that
+    -- START something (Auto Fish, Auto Shake, Auto Reel, Enable instant reel, Chest run) are not saved, so a script never begins farming or spending by itself at launch.
+    -- (after the library's own auto-load of a config chosen in the settings tab, which runs one tick after the window is made,
+    -- so what was saved here is what ends up applied)
+    spawn(function()
+        task.wait(0.5)
+        pcall(function() Lib:LoadConfig("autosave") end)
+        local last_cfg = nil
+        pcall(function() last_cfg = Lib:ExportConfig() end)
+        while S.running do
+            task.wait(2)
+            local ok, code = pcall(function() return Lib:ExportConfig() end)
+            if ok and type(code) == "string" and code ~= last_cfg then
+                last_cfg = code
+                pcall(function() Lib:SaveConfig("autosave") end)
+            end
+        end
+    end)
 end
 
 -- the found places were rebuilt: the dropdown gets the new list and starts at the first
@@ -1964,6 +2011,8 @@ spawn(function()
     end
 end)
 log("loaded - everything is on the panel, and starts off")
+-- the reel class table, found ahead of the first reel (see EX.ir_find_class_bg); only read from the game, nothing written
+if type(gc) == "table" and type(gc.find) == "function" and type(gc.read) == "function" then EX.ir_find_class_bg() end
 
 spawn(function()
     while S.running do
