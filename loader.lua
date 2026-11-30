@@ -10,6 +10,7 @@ local GAMES = {
     [16732694052] = "fisch.lua",
     [5750914919] = "fisch.lua",     -- Fisch GameId: matches every place inside the game
     [96469185605358] = "tycoon_farm.lua",
+    [994732206] = "blox_fruits.lua",   -- Blox Fruits GameId: all three seas
 }
 
 local function fetch(path)
