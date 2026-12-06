@@ -60,7 +60,8 @@ local CFG = {
     DROP_FULL = true,    -- a fruit that cannot be stored (the storage is full) is dropped
     AUTO_STORE = false,  -- picked-up fruits put into the inventory
     BRING = false,       -- bring enemies: the enemies of the farm / raid are put right under the character
-    BRING_RANGE = 450,   -- studs: only enemies this near are brought
+    BRING_RANGE = 50,    -- studs: only enemies this near are brought (further ones are not accepted by the server, 2026-11-30); the farm
+                         -- keeps flying to the next enemy as usual, bring only gathers what is already within reach
     BRING_HOP = 40,      -- studs an enemy is moved at most per 60 ms (a longer jump is sent back by the server)
     AURA = false,        -- kill aura: every enemy within AURA_RANGE is hit with the remote attack
     AURA_RANGE = 50,     -- studs (the server counts a hit from about 70 studs, nothing from 93)
@@ -382,7 +383,11 @@ local function start_quest(q)
     comm_busy, comm_busy_t = true, tick()
     spawn(function()
         local r = comm("StartQuest", q.key, q.idx)
-        log(string.format("quest %s #%d (%s x%d, level %d+): server answered %s%s", q.key, q.idx, q.mob, q.count, q.level, tostring(r),
+        -- the answers, from the game's own quest dialogue (DialoguesList.Util): 0 accepted, 1 error, 2 already completed, 3 already have
+        -- this quest, any other number = the level needed
+        local what = ({ [0] = "accepted", [1] = "error", [2] = "already completed", [3] = "already running" })[r]
+            or (type(r) == "number" and ("needs level " .. r)) or "no answer"
+        log(string.format("quest %s #%d (%s x%d, level %d+): %s%s", q.key, q.idx, q.mob, q.count, q.level, what,
             comm_err and (" (error: " .. comm_err .. ")") or ""))
         comm_busy = false
     end)
@@ -448,13 +453,43 @@ local alive_seen = {}       -- model -> how far it was when last seen: enemies o
 -- by the game (always hidden, its text stale), so it is not looked at.
 -- Returns the kills of the running quest, or nil when the panel does not show this quest; the second value is true when there
 -- is no quest panel at all (no quest running).
-local quest_gui = nil
+local quest_gui, quest_win = nil, nil
+
+-- The newer HUD (read live 2026-11-30 on a second account, which never gets TrackedQuestFrame): PlayerGui.HUDRoot.Root.HUD.CoreSafeArea.
+-- QuestWindow, a Frame with one label per task, Title_1 = "Defeat 5 Bandits (0/5)" (also Header.Title "QUEST", Reward_* labels).
+-- Returns kills / nil like quest_progress, and true as the second value when the window is not there or hidden (no quest).
+local function quest_window_progress(q)
+    if not (quest_win and prop(quest_win, "Parent")) then
+        quest_win = nil
+        local w = ask(lp, "FindFirstChild", "PlayerGui")
+        for _, n in ipairs({ "HUDRoot", "Root", "HUD", "CoreSafeArea", "QuestWindow" }) do w = w and ask(w, "FindFirstChild", n) end
+        if not w then return nil, true end
+        quest_win = w
+    end
+    if prop(quest_win, "Visible") == false then return nil, true end
+    S.panel_seen = true
+    for _, c in ipairs(ask(quest_win, "GetChildren") or {}) do
+        local nm = prop(c, "Name")
+        if type(nm) == "string" and nm:match("^Title_%d+$") then
+            local txt = prop(c, "Text")
+            if type(txt) == "string" then
+                local cur, tot = txt:match("%((%d+)%s*/%s*(%d+)%)")
+                if cur and tonumber(tot) == q.count and txt:upper():find(q.mob:upper(), 1, true) then return tonumber(cur), false end
+            end
+        end
+    end
+    return nil, false
+end
+
 local function quest_progress(q)
     if not (quest_gui and prop(quest_gui, "Parent")) then
         local pg = ask(lp, "FindFirstChild", "PlayerGui")
         quest_gui = pg and ask(pg, "FindFirstChild", "TrackedQuestFrame")
-        if not quest_gui then return nil, true end
+        if not quest_gui then return quest_window_progress(q) end
     end
+    -- Seen 2026-11-30: some accounts never get this panel (the quest runs - StartQuest answers 3, "you already have this quest" - but no
+    -- TrackedQuestFrame is ever made). "No panel" only means "no quest" once the panel has been seen on this account.
+    S.panel_seen = true
     local fr = ask(quest_gui, "FindFirstChild", "Frame")
     local pr = fr and ask(fr, "FindFirstChild", "progress")
     local txt = pr and prop(pr, "Text")
@@ -560,7 +595,18 @@ function BT.left(mob)
     local f = rt and ask(rt, "FindFirstChild", "Frame")
     local tm = f and ask(f, "FindFirstChild", "Timer")
     local txt = tm and prop(tm, "Text")
-    local mm, ss = tostring(txt or ""):match("(%d+):(%d+)")
+    -- Seen 2026-11-30: Calamity reads every GUI text as nil at the moment (TextLabel.Text, also Visible/TextSize). With no readable timer the
+    -- boss is only known to be DOWN (the marker is there): a long time is assumed, so duo farms the second quest until the marker is gone
+    -- (the boss is up), instead of 0 = "respawning now", which kept the farm waiting at the boss for ever.
+    if type(txt) ~= "string" then
+        say("bt_notext", "duo: the boss respawn timers cannot be read (GUI text reads nil in Calamity) - a boss counts as down until its marker is gone")
+        return 900
+    end
+    -- "[16:51]" (minutes:seconds) or "[2:25:08]" (hours:minutes:seconds - read live 2026-11-30, Greybeard; the old two-number match
+    -- read that as 2 min 25 s, so duo thought a boss 2.5 hours away was about to respawn)
+    local hh, mm, ss = txt:match("(%d+):(%d+):(%d+)")
+    if hh then return tonumber(hh) * 3600 + tonumber(mm) * 60 + tonumber(ss) end
+    mm, ss = txt:match("(%d+):(%d+)")
     if not mm then return 0 end
     return tonumber(mm) * 60 + tonumber(ss)
 end
@@ -697,7 +743,7 @@ local function brain()
         local ui, hidden = quest_progress(q)
         if ui then
             S.kills, S.hidden_t = ui, nil
-        elseif hidden and not comm_locked() then
+        elseif hidden and S.panel_seen and not comm_locked() then
             -- no quest panel although the quest was asked for: abandoned (by hand, or the server dropped it) or just finished.
             -- After 3 s of that the quest is asked for again, from 0
             S.hidden_t = S.hidden_t or now
@@ -1645,13 +1691,87 @@ end
 
 local DEAD = { n = 0, on = false }
 
+-- Virtual remotes (found 2026-11-30 on a fresh account where every swing did nothing): for some accounts the game's Net module does not
+-- fire RE/RegisterHit directly. Net:RemoteEvent("RegisterHit", true) returns a wrapper whose FireServer sends instead, through a hidden
+-- dispatcher RemoteEvent (it has the attribute "Id" and moves between ReplicatedStorage.Util / Remotes / Assets / Common / FX, so its name
+-- and place keep changing):
+--     dispatcher:FireServer(name, id, ...)
+--     name = "RE/RegisterHit" with every byte xor-ed by floor(workspace:GetServerTimeNow() / 10 % 10) + 1   (Net.netutil)
+--     id   = bit32.bxor(dispatcher:GetAttribute("Id") + 909090, seed * 2)       seed = Net.seed:InvokeServer() (a string like "-7897708")
+--     ...  = the arguments RegisterHit would have got: (part, others, nil, token), and the token alone first
+-- The server only counts the hit that way for those accounts (direct RegisterHit does nothing there); RegisterAttack stays direct.
+-- Live test on the alt: 12 swings through this route took a Bandit from 100 to 56.5 HP, the same swings direct took nothing. The game's own
+-- module cannot be required from here (Calamity's environment lacks RunService:IsServer), so it is rebuilt.
+-- Which route an account needs is learned: the first failed check switches to the other one (REMOTE.route, kept across resets).
+local VR = { key = nil, busy = false, d = nil, d_t = -99 }
+function VR.find()
+    local _, rh = remote_net()
+    local net = rh and prop(rh, "Parent")
+    local places = { net }
+    for _, n in ipairs({ "Util", "Remotes", "Assets", "Common", "FX" }) do places[#places + 1] = ask(RS, "FindFirstChild", n) end
+    for _, p in ipairs(places) do
+        for _, c in ipairs(p and ask(p, "GetChildren") or {}) do
+            -- the dispatcher's name is only digits ("252", "405", "387"): cheap name test first, the attribute only for those
+            local nm = prop(c, "Name")
+            if type(nm) == "string" and nm:match("^%d+$") and ask(c, "GetAttribute", "Id") ~= nil then return c end
+        end
+    end
+end
+-- the scan reads a few hundred instances, and every read costs Calamity time (a scan inside the swing loop stalled it, seen 2026-11-30),
+-- so it runs in its own task and the swing loop only uses the cached dispatcher
+function VR.refresh()
+    if VR.scan_busy or tick() - (VR.req_t or -99) < 1 then return end
+    VR.scan_busy, VR.req_t = true, tick()
+    spawn(function()
+        local d = VR.find()
+        if d then VR.d = d end
+        VR.d_t, VR.scan_busy = tick(), false
+    end)
+end
+function VR.getkey()
+    if VR.key or VR.busy then return end
+    VR.busy = true
+    spawn(function()
+        local _, rh = remote_net()
+        local net = rh and prop(rh, "Parent")
+        local sd = net and ask(net, "FindFirstChild", "seed")
+        local ok, s = pcall(function() return sd:InvokeServer() end)
+        local n = ok and tonumber(s)
+        if n then VR.key = n * 2 else say("vr_key", "remote attack: the virtual route could not read the seed (" .. tostring(s) .. ")") end
+        VR.busy = false
+    end)
+end
+-- sends RegisterHit through the dispatcher; false when it cannot yet (no key / no dispatcher)
+function VR.fire(...)
+    local d = VR.d
+    if not (d and prop(d, "Parent")) then d, VR.d = nil, nil end
+    if not d or tick() - VR.d_t > 10 then VR.refresh() end
+    if not VR.key then VR.getkey() end
+    if not (d and VR.key) then return false end
+    local id = ask(d, "GetAttribute", "Id")
+    if type(id) ~= "number" then VR.d = nil; return false end
+    local k = math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1
+    local name, o = "RE/RegisterHit", {}
+    for i = 1, #name do o[i] = string.char(bit32.bxor(name:byte(i), k)) end
+    local a = table.pack(...)
+    local ok, e = pcall(function() d:FireServer(table.concat(o), bit32.bxor(id + 909090, VR.key), table.unpack(a, 1, a.n)) end)
+    if not ok then say("vr_err", "remote attack: the virtual RegisterHit failed - " .. tostring(e)); return false end
+    return true
+end
+-- one RegisterHit by the route the account needs
+function VR.send(rh, ...)
+    if REMOTE.route == "virtual" then return VR.fire(...) end
+    rh:FireServer(...)
+    return true
+end
+
 -- Every send: one swing and a hit on each of the heads (the first is the main one). Returns handled, sent: handled is true
 -- when the remote attack took the tick (also when it is not due yet), sent when a swing really went out.
 local function remote_fire(heads)
     local ra, rh = remote_net()
     if not (ra and rh) then return false, false end
     local now = tick()
-    if now - REMOTE.last < CFG.REMOTE_MS / 1000 then return true, false end
+    if now - REMOTE.last < (REMOTE.ms or CFG.REMOTE_MS) / 1000 then return true, false end
     REMOTE.last = now
     -- a respawned character is a new session for the server: the token is announced again
     local ch = character()
@@ -1661,11 +1781,18 @@ local function remote_fire(heads)
     -- after a while (how is not known). A new token is announced every 20 s, a swing lost that way costs at most that.
     if REMOTE.token and now - (REMOTE.tok_t or 0) > 20 then REMOTE.token = nil end
     if not REMOTE.token then
-        REMOTE.token = "bf" .. tostring(math.random(100000, 999999))
+        -- the game's own tokens are 8 hex characters (seen 2026-11-30: "041508be"); a fresh account may check the format
+        REMOTE.token = string.format("%04x%04x", math.random(0, 65535), math.random(0, 65535))
         REMOTE.tok_t = now
-        ring_add({ t = now, s = "handshake " .. REMOTE.token })
-        local okh, eh = pcall(function() rh:FireServer(REMOTE.token) end)
+        ring_add({ t = now, s = "handshake " .. REMOTE.token .. " route " .. tostring(REMOTE.route or "direct") })
+        if REMOTE.route == "virtual" and not VR.key then
+            VR.getkey()                               -- the seed is asked for first (it yields), the handshake follows on the next tick
+            REMOTE.token = nil
+            return true, false
+        end
+        local okh, eh = pcall(function() return VR.send(rh, REMOTE.token) end)
         if not okh then say("remote_err_h", "remote attack: the token handshake failed - " .. tostring(eh)) end
+        if okh and eh == false then REMOTE.token = nil end                    -- not sent (virtual route not ready): announced again next tick
         return true, false
     end
     REMOTE.combo = REMOTE.combo % 4 + 1
@@ -1673,13 +1800,17 @@ local function remote_fire(heads)
     local oka, ea = pcall(function() ra:FireServer(c == 4 and 1 or 0.5, c) end)
     if not oka then say("remote_err_a", "remote attack: RegisterAttack failed - " .. tostring(ea)) end
     -- one report: the first head and the others as { rig, part } pairs (what the game's own CombatUtil sends)
+    -- On the virtual route the extra enemies are left out (measured 2026-11-30 on the alt: a report with extra enemies in it did NOTHING
+    -- to the main target while they were out of reach, the same swings with the main target alone took 64 of its 100 health in 12 swings,
+    -- and the extras that were brought next to the character took nothing either). One target per swing there.
     local extras = {}
-    for i = 2, #heads do
+    for i = 2, (REMOTE.route == "virtual") and 0 or #heads do
         local m = prop(heads[i], "Parent")
         if m then extras[#extras + 1] = { m, heads[i] } end
     end
-    local okr, er = pcall(function() rh:FireServer(heads[1], extras, nil, tk) end)
+    local okr, er = pcall(function() return VR.send(rh, heads[1], extras, nil, tk) end)
     if not okr then say("remote_err_r", "remote attack: RegisterHit failed - " .. tostring(er)) end
+    if okr and er == false then return true, false end                    -- the virtual route is not ready yet (no dispatcher / seed): not a swing
     REMOTE.sends = REMOTE.sends + 1
     REMOTE.total = (REMOTE.total or 0) + 1
     ring_add({ t = now, head = heads[1], n = #heads, tk = tk, c = c })
@@ -1704,7 +1835,7 @@ local function aura_scan()
     local pos = r and prop(r, "Position")
     if not (pos and pos.X) then AURA.list = {}; return end
     local out = {}
-    local range = (S.mode == "raid") and math.max(CFG.AURA_RANGE, 65) or CFG.AURA_RANGE
+    local range = math.min(CFG.AURA_RANGE, 50)                           -- the server counts nothing from further than about 50 studs
     local f = enemies_folder()
     for _, m in ipairs(f and ask(f, "GetChildren") or {}) do
         local rp = AURA.roots[m]
@@ -1800,7 +1931,18 @@ local function remote_swing()
     if REMOTE.state == "broken" then
         if tick() - (REMOTE.broken_t or 0) < 8 then return false end
         remote_reset()
-        log("remote attack: trying it again")
+        -- Seen 2026-11-30 on a fresh account / a slower PC: 80 ms swings did no damage three times in a row (the server drops swings that
+        -- arrive bunched up, and a laggy link bunches them). Each retry is slower: 80 -> 160 -> 250 -> 400 ms, then round again.
+        REMOTE.try = (REMOTE.try or 0) + 1
+        local steps = { 80, 160, 250, 400 }
+        REMOTE.ms = steps[(REMOTE.try % #steps) + 1]
+        -- every retry also tries the other route (direct / virtual, see remote_fire), the key may have changed as well
+        REMOTE.route = (REMOTE.route == "virtual") and "direct" or "virtual"
+        VR.key = nil
+        log("remote attack: trying it again, swings every " .. REMOTE.ms .. " ms, route " .. REMOTE.route)
+        if REMOTE.try % #steps == 0 then REMOTE.ms = nil end
+        local lines = ring_lines(6)
+        if #lines > 0 then log("send log: " .. table.concat(lines, " | ")) end
     end
     local m = S.target
     if not fighting() or not m then return false end
@@ -1901,7 +2043,17 @@ local function remote_swing()
     if sent and near and REMOTE.state ~= "works" and REMOTE.sends >= REMOTE_CHECK_N and type(hp) == "number" and type(REMOTE.hp0) == "number" then
         if hp < REMOTE.hp0 then
             REMOTE.state = "works"
-            log("remote attack: works (the enemy lost health)")
+            REMOTE.route_tried = nil
+            log("remote attack: works (the enemy lost health), route " .. tostring(REMOTE.route or "direct") .. ", " .. tostring(REMOTE.ms or CFG.REMOTE_MS) .. " ms per swing")
+        elseif hp > 0 and not REMOTE.route_tried then
+            -- the first failed check: this account may be one whose RegisterHit goes through the virtual dispatcher (see VR) - the other
+            -- route is tried at once, without the 8 s wait
+            REMOTE.route_tried = true
+            local was = REMOTE.route or "direct"
+            REMOTE.route = (was == "virtual") and "direct" or "virtual"
+            log("remote attack: no damage by the " .. was .. " route - trying the " .. REMOTE.route .. " route")
+            remote_reset()
+            return true
         elseif hp > 0 then
             REMOTE.state, REMOTE.broken_t = "broken", tick()
             log("remote attack: no damage after " .. REMOTE.sends .. " sends - the swings use the mouse for 8 s, then it is tried again")
@@ -2042,6 +2194,31 @@ end
 
 end -- do (range sphere)
 
+-- NPC dialogues. Read from ReplicatedStorage.NPCManager, .NPCManager.NPC and .DialogueController (2026-12-03):
+--   * a LEFT CLICK anywhere opens the dialogue of the "closest NPC" - the nearest rendered NPC (workspace.NPCs; far ones are parked in
+--     ReplicatedStorage.NPCs at y -10,000) within 1 + reach studs. No key does it (E, 1 and so on are safe), only MouseButton1 / a tap;
+--   * the game closes an NPC dialogue when the character gets more than 13 + reach studs from that NPC, or dies;
+--   * an open dialogue is drawn in PlayerGui.DialogueGui (a React root: no children while nothing is open), and an NPC dialogue also
+--     raises the player's FORCED_WALKING_STATEClient attribute (an AttributeCounter) while it runs.
+-- After about 2 hours of farming the farm stood still in the "Set Home Point" dialogue (2026-12-03): the character respawns next to that
+-- NPC, and the mouse fallback of the swings clicks. So: no mouse swing next to an NPC, and an open dialogue is closed by moving away.
+local function npc_near(pos, radius)
+    local f = ask(workspace, "FindFirstChild", "NPCs")
+    for _, m in ipairs(f and ask(f, "GetChildren") or {}) do
+        local ok, p = pcall(function() return m:GetPivot().Position end)
+        if ok and typeof(p) == "Vector3" and (p - pos).Magnitude < radius then return prop(m, "Name") or "?" end
+    end
+    return nil
+end
+local function dialogue_open()
+    local fw = ask(lp, "GetAttribute", "FORCED_WALKING_STATEClient")
+    if type(fw) == "number" and fw > 0 then return true end
+    local pg = ask(lp, "FindFirstChild", "PlayerGui")
+    local g = pg and ask(pg, "FindFirstChild", "DialogueGui")
+    local kids = g and ask(g, "GetChildren")
+    return kids ~= nil and #kids > 0
+end
+
 local cursor_t = -99
 local function attacker()
     if not S.attack then return end
@@ -2059,6 +2236,12 @@ local function attacker()
     S.phase = "mouse"
     if not foreground() then say("fg", "Roblox is not in front - the swings wait"); return end
     say("fg", "Roblox is in front")
+    -- a click next to an NPC opens its dialogue (see npc_near above): no mouse swing there
+    local r = my_root()
+    local pos = r and prop(r, "Position")
+    local npc = pos and npc_near(pos, 30)
+    if npc then say("npc_click", "no mouse swing next to the NPC " .. npc .. " - a click would open its dialogue"); return end
+    say("npc_click", "no NPC next to the character")
     -- the cursor in the middle of the view: a click there lands in the game, not on a menu
     if tick() - cursor_t > 2 then
         cursor_t = tick()
@@ -3708,7 +3891,7 @@ function AUTO.bartilo()
             local ui, hidden = quest_progress(BART.q)
             if ui then
                 S.kills, BART.hidden_t = ui, nil
-            elseif hidden and not comm_locked() then
+            elseif hidden and S.panel_seen and not comm_locked() then
                 BART.hidden_t = BART.hidden_t or now
                 if now - BART.hidden_t > 6 then
                     BART.hidden_t, BART.asked = nil, now
@@ -4485,8 +4668,8 @@ local function build_ui()
         AURA.list, AURA.cap, AURA.cap_t = {}, 0, -99
         log("kill aura " .. (on and "on" or "off"))
     end, "Hits every enemy within the range with the remote attack, with the farm or on its own. One swing hits every enemy in range (up to 10): the server takes them all in one hit report (measured), no Buddha form needed"):AddKeybind(nil, "Toggle")
-    ka:Slider("Range", CFG.AURA_RANGE, 1, 5, 70, "", function(v) CFG.AURA_RANGE = v end,
-        "Studs. The server counts a hit from about 70 studs, further does nothing")
+    ka:Slider("Range", math.min(CFG.AURA_RANGE, 50), 1, 5, 50, "", function(v) CFG.AURA_RANGE = math.min(v, 50) end,
+        "Studs, at most 50: further than that the server does not count the hit (seen on a second account, 2026-11-30)")
     ka:Toggle("Show range", CFG.AURA_SHOW, function(on) CFG.AURA_SHOW = on end,
         "A force field sphere around you, as big as the range")
     ka:Toggle("Bring enemies", CFG.BRING, function(on)
@@ -4716,6 +4899,40 @@ own_loop(aura_tick, 0.04, "aura")
 own_loop(aura_sphere, 0.05, "aura sphere")
 own_loop(bring_tick, 0.06, "bring")
 own_loop(function() AUTO.boat_fly_tick() end, 0.03, "boat fly")
+
+-- An NPC dialogue that opened while the farm runs (see npc_near / dialogue_open) is closed the way the game closes it: the character
+-- goes 60 studs up, past the walk-away distance (13 + reach). Up to 3 hops; a dialogue still open 12 s later is ended by a character
+-- reset (the game closes every dialogue on death), at most once in 5 minutes.
+local dlg = { since = nil, hops = 0, t = -99, reset_t = -999 }
+own_loop(function()
+    if not S.farm then dlg.since, dlg.hops = nil, 0; return end
+    if not dialogue_open() then
+        if dlg.since then log(string.format("the dialogue is closed after %.1f s - the farm goes on", tick() - dlg.since)) end
+        dlg.since, dlg.hops = nil, 0
+        return
+    end
+    local now = tick()
+    local r = my_root()
+    local pos = r and prop(r, "Position")
+    if not dlg.since then
+        dlg.since = now
+        log("a dialogue opened during the farm (NPC near: " .. tostring(pos and npc_near(pos, 40) or "none") .. ") - closing it by moving away")
+        return
+    end
+    if now - dlg.since < 1 or now - dlg.t < 2 or not pos then return end
+    dlg.t = now
+    if dlg.hops < 3 then
+        dlg.hops = dlg.hops + 1
+        last_v = nil
+        pcall(teleport, Vector3.new(pos.X, pos.Y + 60, pos.Z))
+        log(string.format("dialogue still open - hop %d of 3, 60 studs up", dlg.hops))
+    elseif now - dlg.since > 12 and now - dlg.reset_t > 300 then
+        dlg.reset_t = now
+        local h = humanoid_of(character())
+        log("the dialogue is still open after 3 hops - resetting the character (the game closes dialogues on death)")
+        if h then pcall(function() h.Health = 0 end) end
+    end
+end, 0.5, "dialogue guard")
 
 -- (defined here, after remote_fire)
 local function cloud_tick()

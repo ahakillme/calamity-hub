@@ -19,8 +19,8 @@
     this one (0xf4 read nothing), so the script finds it on the shake button: the first offset where
     four floats make a square-ish rectangle on the screen. It is checked again on the reel bar.
 
-    Needs Roblox in the foreground (clicks would go to whatever window is in front); the loop
-    waits while it is not. No key binds: the 256-UI panel (menu key P) has the toggles,
+    Input goes through VirtualUser, so Roblox can stay in the background. (CFG.VIRTUAL_USER = false
+    uses the real mouse instead: that needs Roblox in front and the loop waits while it is not.) No key binds: the 256-UI panel (menu key P) has the toggles,
     the numbers and a teleport to any of the listed places.
     Files in Workspace\:
       fisch_status.txt   rewritten every 2 s
@@ -42,6 +42,7 @@ local CFG = {
     AFTER_CATCH   = 2.0,      -- seconds between a catch and the next cast
     MOUSE_DX      = 0,        -- shift every click (windowed Roblox: the window's client origin)
     MOUSE_DY      = 0,
+    VIRTUAL_USER  = true,     -- send input through VirtualUser: works with Roblox in the background (false = real mouse, Roblox in front)
 }
 
 local SCRIPT = "[fisch]"
@@ -165,22 +166,46 @@ local function rect(inst)
     return x, y, w, h
 end
 
+-- Input goes through VirtualUser (Calamity's engine-level input queue): no cursor movement, no focus
+-- change, and it works with Roblox tabbed out. Without it (CFG.VIRTUAL_USER off, or a Calamity with no
+-- virtualinput) the old real mouse / keyboard is used, which needs Roblox in front.
+local VU = nil
+if CFG.VIRTUAL_USER and type(virtualinput) == "function" then
+    local ok, svc = pcall(function() return game:GetService("VirtualUser") end)
+    if ok and svc then VU = svc end
+end
 local function foreground()
+    if VU then return true end
     return type(isrbxactive) ~= "function" or isrbxactive()
 end
+
+-- where the virtual cursor is (client pixels); every press and release happens there
+local vx, vy = 0, 0
+local function vpos() return Vector2.new(math.floor(vx), math.floor(vy)) end
 
 -- when the script last moved or pressed the mouse: the panel ignores presses around then, so the
 -- script's own clicks never flip a toggle
 local own_t = 0
 local function move(x, y)
     own_t = tick()
+    if VU then
+        vx, vy = x, y
+        VU:MoveMouse(vpos())
+        return
+    end
     mousemoveabs(math.floor(x + CFG.MOUSE_DX), math.floor(y + CFG.MOUSE_DY))
+end
+local function press()
+    if VU then VU:Button1Down(vpos()) else mouse1press() end
+end
+local function release()
+    if VU then VU:Button1Up(vpos()) else mouse1release() end
 end
 
 local held = false
 local function hold(on)
-    if on and not held then own_t = tick(); mouse1press(); held = true
-    elseif not on and held then own_t = tick(); mouse1release(); held = false end
+    if on and not held then own_t = tick(); press(); held = true
+    elseif not on and held then own_t = tick(); release(); held = false end
 end
 
 -- Roblox has to see the cursor over a button before the press counts as a click on it: move
@@ -192,12 +217,18 @@ local function click_at(x, y)
     task.wait(0.08)
     move(x + 1, y + 1)
     task.wait(0.05)
-    mouse1press()
+    press()
     task.wait(0.07)
-    mouse1release()
+    release()
 end
 
 local function tap(vk, secs)
+    if VU then
+        VU:SetKeyDown(vk)
+        task.wait(secs or 0.07)
+        VU:SetKeyUp(vk)
+        return
+    end
     input.KeyDown(vk)
     task.wait(secs or 0.07)
     input.KeyUp(vk)
@@ -305,9 +336,9 @@ local function cast()
     if not x then say("cast", "screen size unreadable - not casting"); return false end
     move(x, y)
     task.wait(0.05)
-    mouse1press()
+    press()
     task.wait(CFG.CAST_HOLD)
-    mouse1release()
+    release()
     say("cast", "casting (" .. CFG.CAST_HOLD .. " s hold)")
     set_state("waiting")
     return true
@@ -391,9 +422,9 @@ local function shake(b, now)
     end
     move(cx + 1, cy + 1)          -- a move event Roblox cannot coalesce away: the hover is seen
     task.wait(0.02)
-    mouse1press()
+    press()
     task.wait(0.05)
-    mouse1release()
+    release()
     last_click.btn, last_click.x, last_click.y, last_click.t = b, x, y, tick()
 end
 
@@ -1830,6 +1861,411 @@ end
 -- what has been found: kind -> name -> {x, y, z}
 local KINDS = { { key = "isl", name = "Islands" }, { key = "rod", name = "Rods" }, { key = "npc", name = "NPCs (in game)" } }
 local FOUND = { isl = {}, rod = {}, npc = {} }
+
+-- The places found by a tour of the whole map (2026-10-31: 109 islands, 44 rods, 242 npcs), built into the script: they are
+-- there from the start, before the game has streamed anything in. "kind|name|x|y|z" per line. A live scan overwrites the
+-- position of a place it sees again and adds new ones.
+local BUILT_IN = [==[
+isl|Altar|1296.32|-808.55|-298.94
+isl|Ancientarchivesentrance|5948.79|157.23|482.24
+isl|Ancientarchives|-3155.02|-750.67|2193.14
+isl|Ancient|6056.05|192.23|278.57
+isl|Archive|-3157.53|-757.68|2214.50
+isl|Arch|998.97|126.68|-1237.14
+isl|Atcstart|617.08|324.54|-2045.10
+isl|Bellona|-8817.17|-2352.17|616.84
+isl|Bookshelves|4237.15|-2233.86|-4679.15
+isl|Borealhollowexit|21317.31|252.99|3793.82
+isl|Borealpeak|21299.99|266.10|3857.33
+isl|Brine|-1794.11|-145.85|-3302.92
+isl|Bunker1|1737.94|141.45|-2435.17
+isl|Bunker|1792.08|-330.81|-2389.55
+isl|Calmzone|-4365.93|-11174.70|3589.46
+isl|Camp1|20208.04|209.45|5278.68
+isl|Camp2|19756.59|414.95|5406.70
+isl|Castaway|666.53|170.70|-1830.25
+isl|Chesspuzzle|-4312.79|-11172.50|4102.43
+isl|Coralbastion|2546.81|-1092.98|851.46
+isl|Crafting|-3160.00|-746.36|1684.17
+isl|Crewherald|598.97|164.88|220.40
+isl|Cryogenicastralexit|20085.91|519.91|5413.61
+isl|Cryptexit|129.48|147.64|2043.21
+isl|Crystalcove|1363.99|-586.90|2461.33
+isl|Cultistlair|4373.84|-1994.55|-4675.10
+isl|Deepshop|-979.20|-247.91|-2699.87
+isl|Deep|-1510.89|-237.70|-2852.91
+isl|Desolate|-1654.97|-213.52|-2845.95
+isl|Enchantaltar|1310.73|-808.55|-103.47
+isl|Enchantedcrevice|737.17|-756.84|-537.37
+isl|Enchant|1296.32|-808.55|-298.94
+isl|Executive|-29.84|-250.48|199.12
+isl|Exitbazaar|683.99|165.08|306.18
+isl|Fischfright|-14548.97|166.10|-9669.61
+isl|Fissure|-8818.71|-4246.17|-241.22
+isl|Flowerguardian|-2447.62|-318.57|-2900.55
+isl|Frostwyrm|21681.96|148.76|3895.26
+isl|Gamma|2233.24|-804.72|1021.37
+isl|Hallofwhisper|4195.16|-1999.89|-4679.03
+isl|Hallwayofwhispers|4400.55|-2228.55|-4680.08
+isl|Icepuzzle|19232.73|401.95|6010.35
+isl|Jungle|-2713.30|157.14|-2058.98
+isl|Keepers|1296.32|-808.55|-298.94
+isl|Krakenpuzzle1|-4352.25|-621.45|2703.39
+isl|Krakenpuzzle3|-4283.25|-688.55|1112.49
+isl|Krakenpuzzle4|-4957.25|-579.75|1870.69
+isl|Leverpuzzle|19955.67|589.35|5571.54
+isl|Livinggarden|-2687.22|-305.82|-2787.02
+isl|Livyatan|5715.65|179.73|334.76
+isl|Lostjungle|-2960.79|140.83|-2198.34
+isl|Lumin|-1016.47|-304.52|-4014.45
+isl|Merlin|-949.01|231.53|-985.98
+isl|Meteor|5701.73|184.45|572.08
+isl|Midasmates|8202.82|194.20|-17262.04
+isl|Mineshaft|-705.12|-857.48|-108.48
+isl|Mod|-29.84|-250.48|199.12
+isl|Montyslab|-10265.42|-493.02|981.02
+isl|Moosewoodisland|349.33|138.40|327.75
+isl|Moosewood|383.10|131.24|243.93
+isl|Mushgrove|2501.49|127.76|-720.70
+isl|Natescaveexit|-914.28|208.50|-1027.93
+isl|Nectarden|-2038.27|-283.82|-3213.18
+isl|Northglider|20240.86|759.24|5756.47
+isl|Obelisk_Grey|3091.60|-1086.23|973.00
+isl|Obelisk_Purple|2857.40|-1084.33|738.10
+isl|Obelisk_Red|3274.90|-1104.93|859.50
+isl|Obelisk_Sand|2858.80|-1060.63|956.60
+isl|Oilrig|-1895.65|224.55|-499.78
+isl|Olympianfissure|-8818.71|-4246.17|-241.22
+isl|Passageofoaths|4280.21|-2478.55|-4680.23
+isl|Podium1|-3463.95|-2254.82|3832.92
+isl|Podium4|-4333.01|-11185.57|3196.41
+isl|Poseidonpuzzle|-3695.20|-542.15|1013.88
+isl|Redmarlins|550.88|306.19|-2035.35
+isl|Roslitsubmarine|-1331.69|134.44|313.45
+isl|Roslit|-1476.51|130.17|671.69
+isl|Rotbloom|-2542.26|-270.65|-2392.79
+isl|Scoriamines|-4541.22|-710.31|-2035.46
+isl|Scoriavolcano|-5420.57|179.15|-1539.26
+isl|Scoria|-5048.50|134.99|-1365.44
+isl|Shadybazaar|-2768.00|-1027.48|6198.00
+isl|Shady|-3036.43|-1029.49|6041.80
+isl|Snowcapastralexit|2678.73|148.25|2579.96
+isl|Snowcap|2648.68|139.07|2521.30
+isl|Snow|2648.68|139.07|2521.30
+isl|Sunkencave|-5136.95|-710.35|1711.49
+isl|Sunkenpanel|-4615.35|-595.55|1843.49
+isl|Sunkenpuzzle|-4855.27|-592.35|1841.41
+isl|Sunstone|-933.26|128.14|-1119.52
+isl|Swamp|2501.49|127.76|-720.70
+isl|Tavern|555.71|309.55|-2069.32
+isl|Terrapin|-143.88|141.17|1909.61
+isl|Thalassar|2887.59|-579.54|1263.48
+isl|Thedepthsentrance|11.46|-701.88|1230.85
+isl|Thedepthsmazeexit|978.14|-686.91|1253.74
+isl|Thedepthsobby|66.99|-701.88|1230.85
+isl|Thedepths|568.15|-701.88|1230.85
+isl|Tidefallcastle|4376.22|-1092.71|919.99
+isl|Tidefall|3153.99|-1079.90|761.33
+isl|Toxicboil|-2673.05|-312.34|-2266.04
+isl|Toxicgrove|-2866.70|-305.82|-2201.00
+isl|Treasureappraiser|8194.08|227.50|-17174.85
+isl|Treasureisland|8469.11|189.45|-17364.45
+isl|Vertigo|-112.01|-492.90|1040.33
+isl|Volcanicvents|-3357.09|-2021.96|4077.72
+isl|Volcano|-1888.52|163.85|329.24
+isl|Wilson|2938.81|277.47|2567.13
+isl|Zeuspuzzle|-4296.20|-669.15|2353.88
+npc|..?|694.68|168.08|302.19
+npc|???|-171.33|-515.05|1152.81
+npc|Abyssus|1400.43|-1016.62|966.16
+npc|Admin Relic Dealer|-2973.43|-1029.96|5942.60
+npc|Agaric|2600.98|132.34|-728.78
+npc|Alfredrickus|-1500.68|140.21|769.65
+npc|Analyst Archaeologist|6086.08|197.10|277.07
+npc|Ancient Isle Angler|5738.28|178.44|-51.96
+npc|Ancient Shipwright|6293.70|133.99|888.51
+npc|Ancient Skin Merchant|6029.70|196.77|267.01
+npc|Appraiser|452.63|150.50|206.89
+npc|Apprentice Archaeologist|6087.57|196.35|283.13
+npc|Architect Brickshell|-1931.51|224.69|-432.71
+npc|Arnold|320.11|133.98|264.32
+npc|Ashe|-1709.98|149.26|729.30
+npc|Aspicientis|1214.51|-708.39|1319.82
+npc|Astronomer Vega|-1877.73|224.44|-414.67
+npc|Axel|-970.40|203.38|-1067.69
+npc|Bait Dealer|-2938.85|-1028.03|6053.59
+npc|Bazaar Guard|688.99|139.17|322.56
+npc|Black Market Shopkeeper|-3057.88|-1029.26|6064.02
+npc|Brother Eli|4334.96|-2234.91|-4702.57
+npc|Brother Tobias|4299.39|-2007.63|-4697.20
+npc|Caleb|4285.53|-2232.34|-4692.27
+npc|Caleia|979.09|131.32|-1231.13
+npc|Calvin|-2921.95|-1027.79|5976.39
+npc|Captain Ahab|440.98|135.20|358.24
+npc|Carbon|1861.19|-323.79|-2399.36
+npc|Carl|-2796.10|164.67|-1905.29
+npc|Castaway Cliffs Shipwright|707.76|133.99|-1691.10
+npc|Chiseler|6087.19|196.42|294.53
+npc|Chloe|-919.91|208.72|-1048.96
+npc|Clarence|-1625.39|-231.07|-2903.85
+npc|Construction Jim|-1937.44|223.99|-470.83
+npc|Construction Lead|-944.46|223.19|-969.79
+npc|Construction Sam|-1817.63|133.57|-521.11
+npc|Construction Steel|-1998.64|257.48|-463.56
+npc|Construction Worker|-932.48|244.46|-974.64
+npc|Corin|4355.79|-2233.36|-4654.43
+npc|Crimson Cavern Angler|-1069.79|-363.34|-4809.41
+npc|Crimson Guard|-1004.39|-342.31|-4897.50
+npc|CultistNpcs|4291.95|-2007.38|-4624.79
+npc|Custos|20.38|-708.39|1253.48
+npc|Daily Shopkeeper|223.63|139.21|16.49
+npc|Daisy|561.58|167.47|208.16
+npc|Dave|1077.98|306.86|-1224.58
+npc|Desolate Skin Merchant|-1573.12|-289.91|-2965.45
+npc|Diggity Dredge|277.45|215.24|-2092.56
+npc|Disco Dan|-1063.48|209.48|-937.16
+npc|Diver Barry|3320.85|-1098.99|808.11
+npc|Diver Benny|2560.69|-1084.68|740.34
+npc|Diver Bobby|2547.34|-1096.02|901.42
+npc|Diver Buddy|2966.36|-1100.56|918.89
+npc|Diver Corey|2912.75|-1099.58|455.52
+npc|Diver Danny|2621.61|-1099.65|877.25
+npc|Diver Eddie|2902.95|-1102.64|203.24
+npc|Diver Freddie|3099.19|-1093.41|931.01
+npc|Diver Gary|3181.09|-1088.80|685.11
+npc|Diver Henry|3039.87|-1100.14|663.01
+npc|Diver Jerry|3255.29|-1097.96|1136.38
+npc|Diver Johnny|2802.01|-1067.57|850.08
+npc|Diver Larry|3397.09|-1097.08|857.29
+npc|Diver Lenny|2613.06|-1083.12|798.70
+npc|Diver Nicky|2923.33|-1093.89|557.50
+npc|Diver Percy|3126.81|-1052.60|1204.98
+npc|Diver Perry|3172.34|-1052.57|1296.20
+npc|Diver Ronnie|2510.60|-1063.67|870.00
+npc|Diver Rudy|3029.59|-1107.87|1086.50
+npc|Diver Sonny|2458.94|-1094.92|759.45
+npc|Diver Teddy|3152.93|-1101.20|794.65
+npc|Diver Terry|3371.73|-1100.13|987.63
+npc|Diver Tony|2960.46|-1102.20|312.45
+npc|Diver Wesley|2860.52|-1089.65|749.44
+npc|Diver|517.13|152.50|304.86
+npc|Divine Hunter|-1527.09|130.29|2199.21
+npc|Dorian|4253.81|-1999.68|-4648.04
+npc|Doug|-1868.20|224.69|-602.20
+npc|Dr Glimmerfin|-1941.79|132.50|-365.48
+npc|Dr. Monty|-10277.37|-494.02|991.83
+npc|DrownedAppraiser|3166.77|-1098.05|778.73
+npc|Drowned|1380.00|-608.50|2374.89
+npc|Elias|4272.35|-2482.34|-4707.48
+npc|Elijah|-2532.53|-274.13|-2325.48
+npc|EnchantedCreviceNpcs|660.43|-751.98|-469.93
+npc|Explorer Archaeologist|5971.82|258.79|236.79
+npc|Explorer|-2756.52|160.18|-2076.70
+npc|Fabulous Deity|-4300.94|-11001.47|3654.74
+npc|Felix|-2640.36|-317.44|-2398.03
+npc|FischfrightGoblins|373.47|136.53|194.26
+npc|Fisher|635.48|166.49|200.99
+npc|Fritz|-2536.12|-309.68|-3059.01
+npc|Furnisher|-980.39|225.30|-1001.36
+npc|Gardener|-2394.10|-318.17|-2762.59
+npc|Gatherer Archaeologist|6028.23|194.98|298.56
+npc|Glorp|-1523.89|143.18|332.06
+npc|Guard|4417.76|-1997.38|-4669.00
+npc|HadesNpcs|-8008.18|-4250.98|596.79
+npc|Hector|8354.20|191.94|-17192.46
+npc|Henry|483.54|152.38|236.30
+npc|Hiker #3|19824.35|132.65|5216.86
+npc|Hiker #5|20163.30|781.01|5726.21
+npc|Hiker #6|20131.09|210.62|5454.23
+npc|Hiker #7|20221.43|756.70|5782.15
+npc|Hiker #8|20203.26|210.10|5201.78
+npc|Hiker #9|19802.95|424.75|5356.39
+npc|Hunting Angler|-2998.41|-1025.22|6107.49
+npc|Idle Fishing NPC 1|73.08|133.14|2139.43
+npc|Idle Fishing NPC 2.5|-1778.03|148.34|653.23
+npc|Idle Fishing NPC 2|-1778.41|150.34|648.07
+npc|Idle Fishing NPC 3|-1428.03|132.99|686.86
+npc|Idle Fishing NPC Moosewood2|365.41|132.45|182.10
+npc|Idle Fishing NPC Moosewood|403.46|135.75|348.30
+npc|Idle Fishing NPC Terrapin|-71.39|134.18|2036.73
+npc|InnKeepers|487.46|150.80|231.50
+npc|Jack|-180.85|143.77|1949.72
+npc|Jim|-2694.59|222.06|-2219.46
+npc|John|-2888.92|255.65|-2076.28
+npc|Jolly Zach|317.86|201.24|-1835.64
+npc|Jordan|-2446.79|-319.67|-2962.17
+npc|Joseph|-925.26|185.82|-1056.13
+npc|Kenith|-1143.17|134.10|-1077.30
+npc|LabNpcs|-1915.06|228.31|-532.59
+npc|Laboratory Shipwright|-1822.23|129.40|-436.99
+npc|Lantern Keeper|715.96|167.53|335.92
+npc|Lars|8317.49|193.99|-17125.88
+npc|Leeri|-142.27|-548.30|1426.43
+npc|Lepo|-1023.08|-329.81|-4421.62
+npc|Living Garden Shipwright|-2733.47|-315.68|-2740.25
+npc|Lost Diver|3226.32|-593.67|980.24
+npc|Lost Jungle Shipwright|-2373.10|133.00|-2047.04
+npc|Lost Spirit|-7689.91|-4261.13|399.86
+npc|LostJungleAngler|-2726.22|227.80|-2186.20
+npc|Lucas|449.34|182.00|180.69
+npc|Lucien|4362.09|-2482.21|-4693.40
+npc|Lulled Ghost|-1005.02|-229.11|-2691.34
+npc|Lumberjack Alex|21450.04|254.41|3852.69
+npc|Luminescent Cavern Angler|-1045.57|-337.13|-4078.42
+npc|Mad Chemist|-2571.37|-317.83|-2389.89
+npc|Malcolm|4407.57|-1995.40|-4670.12
+npc|Man Working On Rowboat|-1446.37|134.98|702.08
+npc|Marcus|4256.74|-1980.68|-4735.64
+npc|MarianasAwakeningNpcs|-1415.15|135.41|481.51
+npc|Marlon Friend|358.46|132.00|199.83
+npc|Merchants|466.16|151.00|224.50
+npc|Merlin|-950.21|222.24|-990.48
+npc|Meteor Maniac Matthew|19739.30|435.30|5342.50
+npc|Meteoriticist|5921.07|262.07|596.80
+npc|Midas' Mates|8198.06|197.43|-17258.48
+npc|Mike|-2528.73|-312.64|-2936.83
+npc|Mods Lantern Keeper|-39.05|-246.60|195.64
+npc|Moosewood Angler|480.10|150.50|302.23
+npc|Moosewood Shipwright|357.97|133.62|258.15
+npc|Mushgrove Guard|2520.90|159.58|-890.35
+npc|Mushgrove Shipwright|2775.35|144.15|-621.70
+npc|Mushgrove Skin Merchant|2642.85|129.79|-708.43
+npc|Nathaniel|-720.86|-863.81|-69.26
+npc|Nick|1260.87|-724.22|1288.13
+npc|Occultus|1021.30|-704.88|1564.43
+npc|Oddie|-937.33|203.37|-922.49
+npc|Old Man|-1430.44|135.46|717.47
+npc|Oliver|-2972.99|144.86|-2160.27
+npc|Olivia|-2614.99|-319.50|-2448.72
+npc|OlympusGuides|-8720.62|-2359.54|788.44
+npc|Orc|-1848.14|165.71|165.60
+npc|Owen|4338.81|-2008.98|-4634.76
+npc|Paul|374.80|134.50|321.86
+npc|Perdido|-98.76|-566.30|1549.70
+npc|Perditus|768.72|-730.58|1382.93
+npc|Phineas|469.91|150.69|277.95
+npc|Pierre|391.39|135.35|196.71
+npc|Plagued Reaper|-2675.84|-316.95|-2295.06
+npc|Prized Shadow|21133.33|255.99|3761.11
+npc|Quiet Synph|566.26|152.00|353.87
+npc|Ralph|-2302.71|-320.66|-2993.11
+npc|Rave|-14592.44|195.92|-9935.40
+npc|Red Marlins|431.87|200.25|-1785.26
+npc|Rhea|-1037.79|202.73|-1115.55
+npc|RoRed|-1922.05|264.22|120.47
+npc|Roddy|-1004.01|-244.91|-2737.48
+npc|Rory|-2374.51|-315.97|-2850.01
+npc|Roslit Angler|-1513.03|139.97|686.44
+npc|Roslit Shipwright|-1452.06|134.59|745.39
+npc|Roslit Skin Merchant|-1625.73|135.26|616.13
+npc|Rowan|4335.87|-2233.50|-4659.41
+npc|Ruins Diver|2470.57|-584.74|1430.27
+npc|Sangry|632.16|159.36|-1862.92
+npc|Sarah|-2672.99|148.65|-2022.16
+npc|Scoria Reach Shipwright|-4700.64|135.92|-1407.08
+npc|ScoriaReachAngler|-5136.67|155.60|-1327.65
+npc|Scrip Vendor|-2914.29|-1027.24|5956.91
+npc|Seth|-2475.86|-319.82|-2926.01
+npc|Shady Alchemist|-3002.13|-1019.20|6201.88
+npc|Shady Angler|-2926.37|-1028.62|5901.26
+npc|Shady Appraiser|-3025.28|-1028.41|6054.21
+npc|Shady Merchant|-3058.61|-1029.34|6041.70
+npc|Sister Lydia|4344.56|-2011.03|-4717.84
+npc|Sister Ruth|4367.50|-2001.64|-4670.23
+npc|Sleeper|-1498.12|-233.26|-2852.41
+npc|Snowcap Shipwright|2622.94|136.28|2401.31
+npc|Snowcap Skin Merchant|2651.86|141.21|2536.94
+npc|Sophisticated Glorp|-1716.08|155.29|489.45
+npc|Spirit of Ares|-4585.83|-598.91|1838.51
+npc|Spirit of Athena|-4586.80|-598.39|1846.23
+npc|Spirit of Darkness|2092.19|151.57|1031.68
+npc|Spirit of Light|20096.04|1226.46|5395.15
+npc|Spirit of Poseidon|-4266.67|-694.77|1141.32
+npc|Spirit of Zeus|-4311.91|-585.05|2166.66
+npc|Sporeticus|8367.47|189.63|-17293.03
+npc|Sprout|-2577.67|155.74|-2077.84
+npc|Submersus|1211.43|-1015.80|1315.83
+npc|Sunstone Angler|-885.31|133.84|-1118.98
+npc|Sunstone Shipwright|-945.30|131.07|-1116.23
+npc|Synph|-138.26|-512.70|1132.09
+npc|Tenebris|1060.05|-631.18|1309.54
+npc|Terrapin Angler|-152.34|143.99|1950.66
+npc|Terrapin Shipwright|-227.95|144.88|1915.25
+npc|The Depths Angler|981.71|-701.08|1232.30
+npc|The Depths Skin Merchant|1036.81|-807.22|1443.94
+npc|The Restless One|4258.05|-2003.36|-4698.67
+npc|TheDeepNpcs|-429.90|-2386.81|-12705.08
+npc|Thomas|-952.32|204.06|-923.15
+npc|Todd|495.45|158.60|221.14
+npc|Totem Carver|-1025.13|207.34|-936.11
+npc|Toxic Grove Shipwright|-2649.55|-316.49|-2437.13
+npc|Travelling Merchant|425.56|128.94|349.69
+npc|Treasure Appraiser|8187.57|230.53|-17173.99
+npc|Tyler|-2793.00|161.12|-1885.73
+npc|Victor|4264.41|-1985.62|-4626.32
+npc|Volcano Submariner|-3353.15|-2270.85|3797.77
+npc|Watchman|502.22|153.90|381.48
+npc|WhateverGoMyMisos|-1094.82|-368.36|-4820.28
+npc|Wilson|2940.72|280.63|2569.63
+npc|Wyatt|-2443.86|-314.07|-3106.82
+npc|Zane|-5354.44|184.47|-1536.41
+npc|Zara|-5158.61|151.82|-1332.80
+npc|Zeke|-5269.36|145.34|-1441.67
+npc|Zen|-5039.52|156.54|-1232.68
+npc|Zion|-5092.77|139.68|-1455.44
+npc|Zoey|-5237.68|141.96|-1459.54
+npc|fihfrigh|-14575.37|145.45|-9674.30
+npc|mirror Area|-1639.44|-207.19|-2786.16
+npc|omojilea|-14707.70|146.23|-9712.00
+rod|Alpha Rod|-952.95|220.55|-991.76
+rod|Avalanche Rod|19770.08|415.94|5418.84
+rod|Blazebringer Rod|-1968.66|179.63|271.93
+rod|Brine-Infused Rod|-1730.51|-103.02|-3344.84
+rod|Carbon Rod|404.51|136.12|349.04
+rod|Cerulean Fang Rod|0.00|-2000.00|0.00
+rod|Cinder Block Rod|-1971.91|259.18|-531.04
+rod|Coral Rod|2472.92|-1070.44|869.63
+rod|Crystalized Rod|19239.21|399.46|6037.08
+rod|Daybreaker Rod|-5093.55|145.50|-1517.71
+rod|Decayed Rod|-2687.86|-312.21|-2181.81
+rod|Ethereal Prism Rod|-4360.01|-11171.42|3718.95
+rod|Ethereal PrismRod|-4358.92|-11175.26|3715.75
+rod|FakeRod|19966.26|630.84|5552.88
+rod|Fallen Rod|3152.84|-1096.60|785.28
+rod|Fast Rod|471.33|152.43|278.58
+rod|Firefly Rod|377.34|201.97|-1774.54
+rod|Flimsy Rod|372.58|132.91|322.34
+rod|Fortune Rod|-1513.39|141.45|752.99
+rod|Free Spirit Rod|-312.85|-862.90|-78.36
+rod|Frog Rod|2543.71|129.58|-760.36
+rod|Ice Warpers Rod|19966.21|588.27|5552.87
+rod|Kings Rod|1376.18|-810.03|-303.17
+rod|Long Rod|485.70|171.66|145.75
+rod|Lost Rod|2880.05|135.99|2726.87
+rod|Lucky Rod|446.09|148.25|222.16
+rod|Magnet Rod|-242.51|139.14|1958.37
+rod|Nocturnal Rod|-141.87|-515.31|1139.05
+rod|Phoenix Rod|5970.94|270.92|852.35
+rod|Plastic Rod|454.43|148.17|229.17
+rod|Poseidon Rod|-4085.82|-561.05|896.16
+rod|Rapid Rod|-1499.83|139.73|756.47
+rod|Reinforced Rod|-986.47|-245.47|-2689.79
+rod|Rod|-44.72|-246.01|192.29
+rod|Steady Rod|479.26|149.07|302.72
+rod|Summit Rod|20210.09|736.27|5711.82
+rod|Tempest Rod|-4926.65|-598.48|1857.31
+rod|Training Rod|457.69|148.36|230.41
+rod|Treasure Rod|8360.75|161.39|-17258.37
+rod|Verdant Shear Rod|-2855.51|256.95|-2061.73
+rod|Volcanic Rod|-3178.31|-2039.66|4021.70
+rod|VolcanicRod|-3188.59|-2041.66|4029.80
+rod|Wildflower Rod|-221.65|139.41|1979.25
+rod|Zeus Rod|-4270.63|-630.05|2663.32
+]==]
+for line in BUILT_IN:gmatch("[^\r\n]+") do
+    local kind, name, x, y, z = line:match("^(%a+)|(.-)|(-?[%d%.]+)|(-?[%d%.]+)|(-?[%d%.]+)$")
+    if kind and FOUND[kind] then FOUND[kind][name] = { tonumber(x), tonumber(y), tonumber(z) } end
+end
 
 local function count(t) local n = 0; for _ in pairs(t) do n = n + 1 end; return n end
 
